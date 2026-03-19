@@ -1,0 +1,33 @@
+[package]
+name = "flyingduck"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# DuckDB (latest 1.4.x, bundles DuckDB engine)
+duckdb = { version = "1.4", features = ["bundled", "vtab-arrow", "appender-arrow"] }
+
+# gRPC
+tonic = "0.12"
+prost = "0.13"
+
+# Arrow (v57 to match duckdb-rs bundled version)
+arrow = { version = "57", features = ["ipc"] }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+[build-dependencies]
+tonic-build = "0.12"

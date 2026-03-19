@@ -1,0 +1,27 @@
+# Rust
+flyingduck/target/
+**/*.rs.bk
+
+# C++ / CMake
+duckdb-flying/build/
+duckdb-flying/cmake-build-*/
+*.o
+*.so
+*.dylib
+*.a
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test data (large files)
+tests/data/*.parquet
+
+# MinIO data
+minio-data/

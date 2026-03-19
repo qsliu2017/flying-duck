@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package flyingduck;
+
+service FlyingDuck {
+  // Execute a SQL fragment (typically read_parquet on S3 files) and stream results back.
+  rpc Execute(ExecuteRequest) returns (stream ResultBatch);
+
+  // Client uploads local data to flyingduck for hybrid joins.
+  // The server stores it as a temporary table for the duration of the session.
+  rpc Upload(stream TupleBatch) returns (UploadAck);
+
+  // Health check.
+  rpc Ping(PingRequest) returns (PongResponse);
+}
+
+// ---------- Execute ----------
+
+message ExecuteRequest {
+  // SQL to execute, e.g. "SELECT * FROM read_parquet('s3://bucket/file.parquet') WHERE x > 10"
+  string sql = 1;
+}
+
+message ResultBatch {
+  // Arrow IPC serialized record batch
+  bytes arrow_ipc = 1;
+
+  // Sequence number for order preservation
+  uint64 seq = 2;
+
+  // Schema (Arrow IPC schema message), sent only in the first batch
+  bytes schema = 3;
+}
+
+// ---------- Upload ----------
+
+message TupleBatch {
+  // Arrow IPC serialized record batch
+  bytes arrow_ipc = 1;
+
+  // Name for the temporary table to create from this upload
+  string table_name = 2;
+
+  // Schema (Arrow IPC schema message), sent only in the first batch
+  bytes schema = 3;
+}
+
+message UploadAck {
+  // Name of the temporary table created
+  string table_name = 1;
+
+  // Number of rows ingested
+  uint64 row_count = 2;
+}
+
+// ---------- Ping ----------
+
+message PingRequest {}
+
+message PongResponse {
+  string version = 1;
+}
