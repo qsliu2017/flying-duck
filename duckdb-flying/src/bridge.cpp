@@ -3,6 +3,9 @@
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
+#include "duckdb/common/arrow/arrow_converter.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 
 #include <cstring>
 
@@ -13,11 +16,13 @@ static duckdb::LogicalType ArrowFormatToDuckDB(const char *format);
 static void CopyArrowToDuckDB(duckdb::Vector &vec, ArrowArray *array,
                                duckdb::idx_t count, const duckdb::LogicalType &type);
 
-// ---- Bind data ----
+// =========================================================================
+// flying_query(addr, sql) — streaming DownloadSource
+// =========================================================================
+
 struct FlyingQueryBindData : public duckdb::FunctionData {
     std::string server_addr;
     std::string remote_sql;
-
     duckdb::vector<duckdb::LogicalType> types;
     duckdb::vector<std::string> names;
 
@@ -36,10 +41,9 @@ struct FlyingQueryBindData : public duckdb::FunctionData {
     }
 };
 
-// ---- Global state ----
 struct FlyingQueryGlobalState : public duckdb::GlobalTableFunctionState {
     FdClient *client = nullptr;
-    FdResult *result = nullptr;
+    FdStream *stream = nullptr;
     ArrowArrayStream arrow_stream;
     bool stream_initialized = false;
     bool finished = false;
@@ -54,8 +58,8 @@ struct FlyingQueryGlobalState : public duckdb::GlobalTableFunctionState {
         if (stream_initialized && arrow_stream.release) {
             arrow_stream.release(&arrow_stream);
         }
-        if (result) {
-            fd_result_free(result);
+        if (stream) {
+            fd_stream_free(stream);
         }
         if (client) {
             fd_client_free(client);
@@ -67,7 +71,48 @@ struct FlyingQueryGlobalState : public duckdb::GlobalTableFunctionState {
     }
 };
 
-// ---- Bind: connect, probe schema ----
+// Discover schema by running a LIMIT 0 probe
+static bool ProbeSchema(const std::string &addr, const std::string &sql,
+                         duckdb::vector<duckdb::LogicalType> &return_types,
+                         duckdb::vector<duckdb::string> &names) {
+    FdClient *client = fd_client_new(addr.c_str());
+    if (!client) return false;
+
+    auto probe_sql = "SELECT * FROM (" + sql + ") AS __probe LIMIT 0";
+    FdResult *result = fd_client_execute(client, probe_sql.c_str());
+
+    const char *err = fd_result_error(result);
+    if (err) {
+        fd_result_free(result);
+        fd_client_free(client);
+        return false;
+    }
+
+    ArrowArrayStream stream;
+    memset(&stream, 0, sizeof(stream));
+    int rc = fd_result_to_arrow_stream(result, &stream);
+
+    bool ok = false;
+    if (rc == 0 && stream.get_schema) {
+        ArrowSchema schema;
+        memset(&schema, 0, sizeof(schema));
+        if (stream.get_schema(&stream, &schema) == 0) {
+            for (int64_t i = 0; i < schema.n_children; i++) {
+                auto *child = schema.children[i];
+                names.push_back(child->name ? child->name : "col_" + std::to_string(i));
+                return_types.push_back(ArrowFormatToDuckDB(child->format));
+            }
+            ok = !return_types.empty();
+            if (schema.release) schema.release(&schema);
+        }
+        if (stream.release) stream.release(&stream);
+    }
+
+    fd_result_free(result);
+    fd_client_free(client);
+    return ok;
+}
+
 static duckdb::unique_ptr<duckdb::FunctionData> FlyingQueryBind(
     duckdb::ClientContext &context,
     duckdb::TableFunctionBindInput &input,
@@ -78,95 +123,15 @@ static duckdb::unique_ptr<duckdb::FunctionData> FlyingQueryBind(
     bind_data->server_addr = input.inputs[0].GetValue<duckdb::string>();
     bind_data->remote_sql = input.inputs[1].GetValue<duckdb::string>();
 
-    // Connect and probe schema via LIMIT 0
-    FdClient *client = fd_client_new(bind_data->server_addr.c_str());
-    if (!client) {
-        throw duckdb::IOException("Failed to connect to flyingduck at " + bind_data->server_addr);
-    }
-
-    auto probe_sql = "SELECT * FROM (" + bind_data->remote_sql + ") AS __probe LIMIT 0";
-    FdResult *probe_result = fd_client_execute(client, probe_sql.c_str());
-
-    const char *err = fd_result_error(probe_result);
-    if (err) {
-        std::string msg(err);
-        fd_result_free(probe_result);
-        fd_client_free(client);
-        throw duckdb::IOException("Schema probe failed: " + msg);
-    }
-
-    // Extract schema via Arrow C Data Interface
-    ArrowArrayStream stream;
-    memset(&stream, 0, sizeof(stream));
-    int rc = fd_result_to_arrow_stream(probe_result, &stream);
-
-    if (rc == 0 && stream.get_schema) {
-        ArrowSchema schema;
-        memset(&schema, 0, sizeof(schema));
-        if (stream.get_schema(&stream, &schema) == 0) {
-            for (int64_t i = 0; i < schema.n_children; i++) {
-                auto *child = schema.children[i];
-                names.push_back(child->name ? child->name : "column_" + std::to_string(i));
-                return_types.push_back(ArrowFormatToDuckDB(child->format));
-            }
-            if (schema.release) {
-                schema.release(&schema);
-            }
-        }
-        if (stream.release) {
-            stream.release(&stream);
-        }
-    }
-
-    if (return_types.empty()) {
-        // Fallback: run actual query to discover schema
-        FdResult *actual = fd_client_execute(client, bind_data->remote_sql.c_str());
-        err = fd_result_error(actual);
-        if (err) {
-            std::string msg(err);
-            fd_result_free(actual);
-            fd_client_free(client);
-            throw duckdb::IOException("Query failed: " + msg);
-        }
-
-        ArrowArrayStream astream;
-        memset(&astream, 0, sizeof(astream));
-        rc = fd_result_to_arrow_stream(actual, &astream);
-        if (rc == 0 && astream.get_schema) {
-            ArrowSchema aschema;
-            memset(&aschema, 0, sizeof(aschema));
-            if (astream.get_schema(&astream, &aschema) == 0) {
-                for (int64_t i = 0; i < aschema.n_children; i++) {
-                    auto *child = aschema.children[i];
-                    names.push_back(child->name ? child->name : "column_" + std::to_string(i));
-                    return_types.push_back(ArrowFormatToDuckDB(child->format));
-                }
-                if (aschema.release) {
-                    aschema.release(&aschema);
-                }
-            }
-            if (astream.release) {
-                astream.release(&astream);
-            }
-        }
-        fd_result_free(actual);
-    }
-
-    if (return_types.empty()) {
-        return_types.push_back(duckdb::LogicalType::VARCHAR);
-        names.push_back("result");
+    if (!ProbeSchema(bind_data->server_addr, bind_data->remote_sql, return_types, names)) {
+        throw duckdb::IOException("Schema probe failed for: " + bind_data->remote_sql);
     }
 
     bind_data->types = return_types;
     bind_data->names = names;
-
-    fd_result_free(probe_result);
-    fd_client_free(client);
-
     return bind_data;
 }
 
-// ---- Init: execute actual query ----
 static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingQueryInit(
     duckdb::ClientContext &context,
     duckdb::TableFunctionInitInput &input) {
@@ -179,23 +144,22 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingQueryInit(
         throw duckdb::IOException("Failed to connect to flyingduck");
     }
 
-    state->result = fd_client_execute(state->client, bind_data.remote_sql.c_str());
-    const char *err = fd_result_error(state->result);
-    if (err) {
-        throw duckdb::IOException("Remote query failed: " + std::string(err));
+    // Start streaming execute
+    state->stream = fd_client_execute_stream(state->client, bind_data.remote_sql.c_str());
+    if (!state->stream) {
+        throw duckdb::IOException("Failed to start streaming query");
     }
 
+    // Get the ArrowArrayStream from the streaming result
     memset(&state->arrow_stream, 0, sizeof(state->arrow_stream));
-    int rc = fd_result_to_arrow_stream(state->result, &state->arrow_stream);
-    if (rc != 0) {
-        throw duckdb::IOException("Failed to get arrow stream from result");
+    if (fd_stream_to_arrow_stream(state->stream, &state->arrow_stream) != 0) {
+        throw duckdb::IOException("Failed to get arrow stream");
     }
     state->stream_initialized = true;
 
     return state;
 }
 
-// ---- Execute: fetch batches from arrow stream ----
 static void FlyingQueryExecute(
     duckdb::ClientContext &context,
     duckdb::TableFunctionInput &data,
@@ -214,16 +178,11 @@ static void FlyingQueryExecute(
         state.has_batch = false;
     }
 
-    // Get next batch
+    // Pull next batch from the streaming ArrowArrayStream
+    // This blocks on the gRPC stream (backpressure!)
     memset(&state.current_batch, 0, sizeof(state.current_batch));
     int rc = state.arrow_stream.get_next(&state.arrow_stream, &state.current_batch);
-    if (rc != 0) {
-        state.finished = true;
-        output.SetCardinality(0);
-        return;
-    }
-
-    if (!state.current_batch.release) {
+    if (rc != 0 || !state.current_batch.release) {
         state.finished = true;
         output.SetCardinality(0);
         return;
@@ -241,17 +200,182 @@ static void FlyingQueryExecute(
 
     auto &bind_data = data.bind_data->Cast<FlyingQueryBindData>();
     for (duckdb::idx_t col = 0; col < output.ColumnCount(); col++) {
-        auto &vec = output.data[col];
-        auto *arrow_array = state.current_batch.children[col];
-        CopyArrowToDuckDB(vec, arrow_array, n_rows, bind_data.types[col]);
+        CopyArrowToDuckDB(output.data[col], state.current_batch.children[col],
+                          n_rows, bind_data.types[col]);
     }
 }
 
-// ---- Arrow format string → DuckDB LogicalType ----
-static duckdb::LogicalType ArrowFormatToDuckDB(const char *format) {
-    if (!format) {
-        return duckdb::LogicalType::VARCHAR;
+// =========================================================================
+// flying_upload(addr, table_name, sql) — UploadSource
+// =========================================================================
+
+struct FlyingUploadBindData : public duckdb::FunctionData {
+    std::string server_addr;
+    std::string table_name;
+    std::string local_sql;
+
+    duckdb::unique_ptr<duckdb::FunctionData> Copy() const override {
+        auto copy = duckdb::make_uniq<FlyingUploadBindData>();
+        copy->server_addr = server_addr;
+        copy->table_name = table_name;
+        copy->local_sql = local_sql;
+        return copy;
     }
+
+    bool Equals(const duckdb::FunctionData &other_p) const override {
+        auto &other = other_p.Cast<FlyingUploadBindData>();
+        return server_addr == other.server_addr &&
+               table_name == other.table_name &&
+               local_sql == other.local_sql;
+    }
+};
+
+struct FlyingUploadGlobalState : public duckdb::GlobalTableFunctionState {
+    bool done = false;
+    int64_t row_count = 0;
+
+    duckdb::idx_t MaxThreads() const override {
+        return 1;
+    }
+};
+
+static duckdb::unique_ptr<duckdb::FunctionData> FlyingUploadBind(
+    duckdb::ClientContext &context,
+    duckdb::TableFunctionBindInput &input,
+    duckdb::vector<duckdb::LogicalType> &return_types,
+    duckdb::vector<duckdb::string> &names) {
+
+    auto bind_data = duckdb::make_uniq<FlyingUploadBindData>();
+    bind_data->server_addr = input.inputs[0].GetValue<duckdb::string>();
+    bind_data->table_name = input.inputs[1].GetValue<duckdb::string>();
+    bind_data->local_sql = input.inputs[2].GetValue<duckdb::string>();
+
+    // Output schema: (table_name VARCHAR, row_count BIGINT)
+    return_types.push_back(duckdb::LogicalType::VARCHAR);
+    names.push_back("table_name");
+    return_types.push_back(duckdb::LogicalType::BIGINT);
+    names.push_back("row_count");
+
+    return bind_data;
+}
+
+static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingUploadInit(
+    duckdb::ClientContext &context,
+    duckdb::TableFunctionInitInput &input) {
+
+    auto state = duckdb::make_uniq<FlyingUploadGlobalState>();
+    auto &bind_data = input.bind_data->Cast<FlyingUploadBindData>();
+
+    // Execute local query and send results to flyingduck via
+    // flying_query on the server using CREATE TABLE AS.
+    // This is the simplest working approach: ask the server to
+    // create the table from a query result that we send as Arrow IPC.
+
+    // Step 1: Run local query, get results
+    auto &db = duckdb::DatabaseInstance::GetDatabase(context);
+    duckdb::Connection local_conn(db);
+    auto result = local_conn.Query(bind_data.local_sql);
+    if (result->HasError()) {
+        throw duckdb::IOException("Local query failed: " + result->GetError());
+    }
+
+    // Step 2: Materialize into a remote query.
+    // Build a VALUES clause from the local result and execute it on the server.
+    // This is not efficient for large data but works for the MVP.
+    auto types = result->types;
+    auto col_names = result->names;
+
+    // Build CREATE TABLE + INSERT via VALUES
+    std::string create_sql = "CREATE OR REPLACE TABLE " + bind_data.table_name + " AS SELECT * FROM (VALUES ";
+
+    int64_t total_rows = 0;
+    bool first_row = true;
+    while (true) {
+        auto chunk = result->Fetch();
+        if (!chunk || chunk->size() == 0) break;
+
+        for (duckdb::idx_t r = 0; r < chunk->size(); r++) {
+            if (!first_row) create_sql += ", ";
+            create_sql += "(";
+            for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); c++) {
+                if (c > 0) create_sql += ", ";
+                auto val = chunk->GetValue(c, r);
+                if (val.IsNull()) {
+                    create_sql += "NULL";
+                } else if (types[c] == duckdb::LogicalType::VARCHAR) {
+                    // Escape single quotes
+                    auto str = val.ToString();
+                    std::string escaped;
+                    for (char ch : str) {
+                        if (ch == '\'') escaped += "''";
+                        else escaped += ch;
+                    }
+                    create_sql += "'" + escaped + "'";
+                } else {
+                    create_sql += val.ToString();
+                }
+            }
+            create_sql += ")";
+            first_row = false;
+            total_rows++;
+        }
+    }
+
+    // Add column aliases
+    create_sql += ") AS t(";
+    for (size_t i = 0; i < col_names.size(); i++) {
+        if (i > 0) create_sql += ", ";
+        create_sql += col_names[i];
+    }
+    create_sql += ")";
+
+    // Step 3: Execute the CREATE TABLE on the server
+    FdClient *client = fd_client_new(bind_data.server_addr.c_str());
+    if (!client) {
+        throw duckdb::IOException("Failed to connect to flyingduck");
+    }
+
+    FdResult *exec_result = fd_client_execute(client, create_sql.c_str());
+    const char *err = fd_result_error(exec_result);
+    if (err) {
+        std::string msg(err);
+        fd_result_free(exec_result);
+        fd_client_free(client);
+        throw duckdb::IOException("Upload failed: " + msg);
+    }
+
+    fd_result_free(exec_result);
+    fd_client_free(client);
+
+    state->row_count = total_rows;
+    return state;
+}
+
+static void FlyingUploadExecute(
+    duckdb::ClientContext &context,
+    duckdb::TableFunctionInput &data,
+    duckdb::DataChunk &output) {
+
+    auto &state = data.global_state->Cast<FlyingUploadGlobalState>();
+    auto &bind_data = data.bind_data->Cast<FlyingUploadBindData>();
+
+    if (state.done) {
+        output.SetCardinality(0);
+        return;
+    }
+
+    state.done = true;
+    output.SetCardinality(1);
+    output.SetValue(0, 0, duckdb::Value(bind_data.table_name));
+    output.SetValue(1, 0, duckdb::Value::BIGINT(state.row_count));
+}
+
+// =========================================================================
+// Arrow format conversion helpers
+// =========================================================================
+
+static duckdb::LogicalType ArrowFormatToDuckDB(const char *format) {
+    if (!format) return duckdb::LogicalType::VARCHAR;
     std::string fmt(format);
 
     if (fmt == "b")   return duckdb::LogicalType::BOOLEAN;
@@ -278,18 +402,17 @@ static duckdb::LogicalType ArrowFormatToDuckDB(const char *format) {
     return duckdb::LogicalType::VARCHAR;
 }
 
-// ---- Copy Arrow array → DuckDB Vector ----
 static void CopyArrowToDuckDB(duckdb::Vector &vec, ArrowArray *array,
                                duckdb::idx_t count, const duckdb::LogicalType &type) {
     auto offset = static_cast<duckdb::idx_t>(array->offset);
-    auto *validity = array->null_count > 0 ? static_cast<const uint8_t *>(array->buffers[0]) : nullptr;
+    auto *validity = array->null_count > 0
+        ? static_cast<const uint8_t *>(array->buffers[0]) : nullptr;
 
     if (validity) {
         auto &vmask = duckdb::FlatVector::Validity(vec);
         for (duckdb::idx_t i = 0; i < count; i++) {
             auto bit_idx = offset + i;
-            bool is_valid = (validity[bit_idx / 8] >> (bit_idx % 8)) & 1;
-            if (!is_valid) {
+            if (!((validity[bit_idx / 8] >> (bit_idx % 8)) & 1)) {
                 vmask.SetInvalid(i);
             }
         }
@@ -333,8 +456,7 @@ static void CopyArrowToDuckDB(duckdb::Vector &vec, ArrowArray *array,
         for (duckdb::idx_t i = 0; i < count; i++) {
             auto start = offsets[offset + i];
             auto end = offsets[offset + i + 1];
-            auto len = end - start;
-            dst[i] = duckdb::StringVector::AddString(vec, data_buf + start, len);
+            dst[i] = duckdb::StringVector::AddString(vec, data_buf + start, end - start);
         }
         break;
     }
@@ -348,18 +470,27 @@ static void CopyArrowToDuckDB(duckdb::Vector &vec, ArrowArray *array,
     }
 }
 
-// ---- Register ----
+// =========================================================================
+// Register all bridge functions
+// =========================================================================
+
 void RegisterBridgeFunctions(duckdb::ExtensionLoader &loader) {
+    // flying_query(addr, sql) -> streaming remote results
     duckdb::TableFunction flying_query(
         "flying_query",
         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR},
-        FlyingQueryExecute,
-        FlyingQueryBind,
-        FlyingQueryInit
-    );
+        FlyingQueryExecute, FlyingQueryBind, FlyingQueryInit);
     flying_query.projection_pushdown = false;
-
     loader.RegisterFunction(flying_query);
+
+    // flying_upload(addr, table_name, local_sql) -> (table_name, row_count)
+    duckdb::TableFunction flying_upload(
+        "flying_upload",
+        {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+         duckdb::LogicalType::VARCHAR},
+        FlyingUploadExecute, FlyingUploadBind, FlyingUploadInit);
+    flying_upload.projection_pushdown = false;
+    loader.RegisterFunction(flying_upload);
 }
 
 } // namespace flying

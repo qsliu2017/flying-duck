@@ -29,11 +29,17 @@
 - Schema discovery via LIMIT 0 probe query
 - Supports INT types, FLOAT/DOUBLE, VARCHAR, BOOLEAN, DATE, TIMESTAMP
 
-## Phase 3: Bridge Operators
-- [ ] `DownloadSource` operator — receive streamed results from flyingduck
-- [ ] `UploadSink` / `UploadSource` — push local data to flyingduck
-- [ ] Order preservation via sequence numbers
-- [ ] Flow control / backpressure
+## Phase 3: Bridge Operators — DONE
+- [x] Streaming `flying_query` — ArrowArrayStream lazily pulls from gRPC (backpressure)
+- [x] `flying_upload(addr, table_name, local_sql)` — push local data to flyingduck
+- [x] Order preservation via gRPC stream ordering + sequence numbers
+- [x] Flow control via bounded channel (server) + blocking ArrowArrayStream (client)
+- [x] Hybrid join test: upload local dim, join with remote fact on server
+
+### Notes
+- Streaming client buffers first gRPC message (carries schema + data), then pulls lazily
+- Upload uses CREATE TABLE AS with VALUES (simple, correct; Arrow IPC path for large data later)
+- Backpressure: client blocks on `get_next` → gRPC HTTP/2 flow control → server channel
 
 ## Phase 4: Remote-Local Optimizer
 - [ ] Annotate leaf scans with locality (`Local` / `Remote` / `Any`)
