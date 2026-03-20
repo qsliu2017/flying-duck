@@ -5,6 +5,9 @@ flyingduck/target/
 # C++ / CMake
 duckdb-flying/build/
 duckdb-flying/cmake-build-*/
+duckdb-flying/.cache/
+duckdb-flying/client/target/
+duckdb-flying/duckdb/extension/extension_config_local.cmake
 *.o
 *.so
 *.dylib

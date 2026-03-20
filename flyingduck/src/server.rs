@@ -34,35 +34,43 @@ impl FlyingDuck for FlyingDuckService {
         tokio::task::spawn_blocking(move || {
             match engine.execute(&sql) {
                 Ok(result) => {
-                    // Send schema in first batch
                     let schema_bytes = crate::stream::schema_to_ipc(&result.schema)
                         .unwrap_or_default();
 
-                    for (seq, batch) in result.batches.iter().enumerate() {
-                        let ipc = match batch_to_ipc(batch) {
-                            Ok(ipc) => ipc,
-                            Err(e) => {
-                                error!(error = %e, "failed to serialize batch");
-                                let _ = tx.blocking_send(Err(Status::internal(
-                                    format!("serialization error: {e}"),
-                                )));
+                    if result.batches.is_empty() {
+                        // Send schema-only message for empty results (e.g. LIMIT 0)
+                        let msg = ResultBatch {
+                            arrow_ipc: schema_bytes,
+                            seq: 0,
+                            schema: vec![],
+                        };
+                        let _ = tx.blocking_send(Ok(msg));
+                    } else {
+                        for (seq, batch) in result.batches.iter().enumerate() {
+                            let ipc = match batch_to_ipc(batch) {
+                                Ok(ipc) => ipc,
+                                Err(e) => {
+                                    error!(error = %e, "failed to serialize batch");
+                                    let _ = tx.blocking_send(Err(Status::internal(
+                                        format!("serialization error: {e}"),
+                                    )));
+                                    return;
+                                }
+                            };
+
+                            let msg = ResultBatch {
+                                arrow_ipc: ipc,
+                                seq: seq as u64,
+                                schema: if seq == 0 {
+                                    schema_bytes.clone()
+                                } else {
+                                    vec![]
+                                },
+                            };
+
+                            if tx.blocking_send(Ok(msg)).is_err() {
                                 return;
                             }
-                        };
-
-                        let msg = ResultBatch {
-                            arrow_ipc: ipc,
-                            seq: seq as u64,
-                            schema: if seq == 0 {
-                                schema_bytes.clone()
-                            } else {
-                                vec![]
-                            },
-                        };
-
-                        if tx.blocking_send(Ok(msg)).is_err() {
-                            // Client disconnected
-                            return;
                         }
                     }
                 }

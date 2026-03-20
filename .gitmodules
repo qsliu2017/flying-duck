@@ -1,0 +1,3 @@
+[submodule "duckdb-flying/duckdb"]
+	path = duckdb-flying/duckdb
+	url = https://github.com/duckdb/duckdb.git

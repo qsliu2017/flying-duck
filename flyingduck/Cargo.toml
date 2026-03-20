@@ -4,15 +4,15 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# DuckDB (latest 1.4.x, bundles DuckDB engine)
-duckdb = { version = "1.4", features = ["bundled", "vtab-arrow", "appender-arrow"] }
+# DuckDB engine v1.4.x (crate version maps 1:1 to engine version)
+duckdb = { version = "~1.4", features = ["bundled", "vtab-arrow", "appender-arrow"] }
 
 # gRPC
 tonic = "0.12"
 prost = "0.13"
 
-# Arrow (v57 to match duckdb-rs bundled version)
-arrow = { version = "57", features = ["ipc"] }
+# Arrow (v56 to match duckdb 1.4.x bundled version)
+arrow = { version = "56", features = ["ipc"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

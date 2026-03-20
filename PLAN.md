@@ -10,16 +10,24 @@
 - [x] Integration tests (ping, execute, error handling)
 
 ### Notes
-- duckdb-rs v1.4 (bundles DuckDB engine), arrow v57
+- duckdb-rs 1.4.4 (DuckDB engine v1.4.0 LTS), arrow v56
 - Engine trait abstracts DuckDB — swappable later
 - gRPC streaming for results, backpressure via channel capacity
 - S3 config via CLI flags (--s3-endpoint for MinIO, --s3-region for AWS)
 
-## Phase 2: Client Extension (C++ DuckDB extension)
-- [ ] Scaffold DuckDB extension project (`duckdb-flying/`)
-- [ ] gRPC client connection to flyingduck (`connection.cpp`)
-- [ ] Send all-remote queries to flyingduck, receive results
-- [ ] Register extension entry point (`extension.cpp`)
+## Phase 2: Client Extension (C++ DuckDB extension) — DONE
+- [x] Scaffold DuckDB extension project (`duckdb-flying/`)
+- [x] Rust gRPC client library with C FFI (`client/`)
+- [x] `flying_query(addr, sql)` table function — sends SQL to flyingduck, streams results
+- [x] Arrow C Data Interface for schema discovery and data transfer
+- [x] Extension entry point + static linking into DuckDB
+- [x] End-to-end test: DuckDB client → flyingduck server → results
+
+### Notes
+- Extension built against DuckDB v1.4.0 (git submodule)
+- Rust client library (staticlib) handles gRPC, linked via CMake
+- Schema discovery via LIMIT 0 probe query
+- Supports INT types, FLOAT/DOUBLE, VARCHAR, BOOLEAN, DATE, TIMESTAMP
 
 ## Phase 3: Bridge Operators
 - [ ] `DownloadSource` operator — receive streamed results from flyingduck
