@@ -7,6 +7,8 @@ include_directories(include)
 set(EXTENSION_SOURCES
     flying_extension.cpp
     bridge.cpp
+    optimizer.cpp
+    sql_gen.cpp
 )
 
 build_static_extension(flying "" ${EXTENSION_SOURCES})

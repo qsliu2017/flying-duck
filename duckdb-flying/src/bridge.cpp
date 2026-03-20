@@ -20,26 +20,7 @@ static void CopyArrowToDuckDB(duckdb::Vector &vec, ArrowArray *array,
 // flying_query(addr, sql) — streaming DownloadSource
 // =========================================================================
 
-struct FlyingQueryBindData : public duckdb::FunctionData {
-    std::string server_addr;
-    std::string remote_sql;
-    duckdb::vector<duckdb::LogicalType> types;
-    duckdb::vector<std::string> names;
-
-    duckdb::unique_ptr<duckdb::FunctionData> Copy() const override {
-        auto copy = duckdb::make_uniq<FlyingQueryBindData>();
-        copy->server_addr = server_addr;
-        copy->remote_sql = remote_sql;
-        copy->types = types;
-        copy->names = names;
-        return copy;
-    }
-
-    bool Equals(const duckdb::FunctionData &other_p) const override {
-        auto &other = other_p.Cast<FlyingQueryBindData>();
-        return server_addr == other.server_addr && remote_sql == other.remote_sql;
-    }
-};
+// FlyingQueryBindData is defined in flying_extension.hpp
 
 struct FlyingQueryGlobalState : public duckdb::GlobalTableFunctionState {
     FdClient *client = nullptr;
@@ -113,7 +94,7 @@ static bool ProbeSchema(const std::string &addr, const std::string &sql,
     return ok;
 }
 
-static duckdb::unique_ptr<duckdb::FunctionData> FlyingQueryBind(
+duckdb::unique_ptr<duckdb::FunctionData> FlyingQueryBind(
     duckdb::ClientContext &context,
     duckdb::TableFunctionBindInput &input,
     duckdb::vector<duckdb::LogicalType> &return_types,
@@ -132,7 +113,7 @@ static duckdb::unique_ptr<duckdb::FunctionData> FlyingQueryBind(
     return bind_data;
 }
 
-static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingQueryInit(
+duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingQueryInit(
     duckdb::ClientContext &context,
     duckdb::TableFunctionInitInput &input) {
 
@@ -160,7 +141,7 @@ static duckdb::unique_ptr<duckdb::GlobalTableFunctionState> FlyingQueryInit(
     return state;
 }
 
-static void FlyingQueryExecute(
+void FlyingQueryExecute(
     duckdb::ClientContext &context,
     duckdb::TableFunctionInput &data,
     duckdb::DataChunk &output) {
